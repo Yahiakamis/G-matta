@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Gåmatta</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<meta name="theme-color" content="#0e0f12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<style>
+  :root { --bg:#0e0f12; --card:#1a1c21; --txt:#f2f2f2; --mut:#8a8f98; --go:#1fbf5f; --stop:#e5342b; --acc:#3b82f6; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; user-select:none; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--txt); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  body { display:flex; flex-direction:column; height:100dvh; padding:12px; gap:12px; }
+  header { display:flex; align-items:center; gap:10px; }
+  #status { flex:1; font-size:15px; color:var(--mut); }
+  #status.ok { color:var(--go); }
+  .small { background:var(--card); color:var(--txt); border:1px solid #2a2d34; border-radius:12px; padding:12px 14px; font-size:15px; font-weight:600; }
+  .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+  .stat { background:var(--card); border-radius:14px; padding:10px; text-align:center; }
+  .stat b { display:block; font-size:30px; font-variant-numeric:tabular-nums; }
+  .stat span { font-size:12px; color:var(--mut); text-transform:uppercase; letter-spacing:.05em; }
+  .speed { display:grid; grid-template-columns:1fr 1.2fr 1fr; gap:10px; align-items:stretch; }
+  .speed button { font-size:44px; font-weight:800; border:none; border-radius:18px; background:var(--card); color:var(--txt); min-height:96px; }
+  .speed button:active { background:#2a2d34; }
+  .speed .val { display:flex; flex-direction:column; justify-content:center; align-items:center; background:var(--card); border-radius:18px; }
+  .speed .val b { font-size:46px; font-variant-numeric:tabular-nums; }
+  .speed .val span { font-size:12px; color:var(--mut); }
+  #main { flex:1; border:none; border-radius:28px; font-size:clamp(48px,14vw,96px); font-weight:900; letter-spacing:.04em; color:#fff; background:var(--go); min-height:220px; transition:background .15s; }
+  #main.running { background:var(--stop); }
+  #main:disabled { background:#2a2d34; color:#555; }
+  #main:active { filter:brightness(.85); }
+  .hint { font-size:12px; color:var(--mut); text-align:center; }
+  #log { font-size:11px; color:#666; max-height:60px; overflow:auto; font-family:ui-monospace,monospace; }
+</style>
+</head>
+<body>
+<header>
+  <div id="status">Inte ansluten</div>
+  <button class="small" id="connect">Anslut</button>
+</header>
+
+<div class="stats">
+  <div class="stat"><b id="time">0:00</b><span>Tid</span></div>
+  <div class="stat"><b id="dist">0.00</b><span>km</span></div>
+  <div class="stat"><b id="steps">–</b><span>Steg</span></div>
+</div>
+
+<div class="speed">
+  <button id="minus">−</button>
+  <div class="val"><b id="spd">0.0</b><span>km/h (mål <span id="target">2.0</span>)</span></div>
+  <button id="plus">+</button>
+</div>
+
+<button id="main" disabled>START</button>
+<div class="hint">Hela den stora knappen är tryckyta. Mellanslag/Enter på tangentbord = start/stopp.</div>
+<details id="diagbox" hidden><summary class="hint">Diagnos (ta en skärmbild och skicka till Claude)</summary><pre id="diag" style="font-size:12px;color:#aaa;white-space:pre-wrap"></pre></details>
+<div id="log"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const log = m => { $('log').textContent = m + '\n' + $('log').textContent.slice(0, 600); };
+
+let dev, proto = null, writeChar, cp;          // proto: 'ks' (KingSmith WalkingPad) eller 'ftms'
+let running = false, target = 2.0, startTs = 0, timerId, pollId, wakeLock;
+const MIN = 0.5, MAX = 6.0;
+
+// ---------- UI ----------
+function setRunning(r) {
+  running = r;
+  $('main').textContent = r ? 'STOPP' : 'START';
+  $('main').classList.toggle('running', r);
+}
+function setStatus(t, ok) { $('status').textContent = t; $('status').className = ok ? 'ok' : ''; }
+function fmtTime(s) { s = Math.max(0, Math.floor(s)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60;
+  return h ? `${h}:${String(m).padStart(2,'0')}:${String(x).padStart(2,'0')}` : `${m}:${String(x).padStart(2,'0')}`; }
+function showTarget() { $('target').textContent = target.toFixed(1); }
+function vibrate() { try { navigator.vibrate && navigator.vibrate(60); } catch(e){} }
+
+async function keepAwake() { try { wakeLock = await navigator.wakeLock?.request('screen'); } catch(e){} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && dev?.gatt?.connected) keepAwake(); });
+
+// ---------- KingSmith WalkingPad (FE00/FE01/FE02) ----------
+function ksCmd(cmd, val) {
+  const b = [0xF7, 0xA2, cmd, val, 0, 0xFD];
+  b[4] = (b[1] + b[2] + b[3]) & 0xFF;
+  return new Uint8Array(b);
+}
+async function ksWrite(cmd, val) { await writeChar.writeValue(ksCmd(cmd, val)); await new Promise(r => setTimeout(r, 150)); }
+function ksParse(dv) {
+  if (dv.byteLength < 14 || dv.getUint8(0) !== 0xF8 || dv.getUint8(1) !== 0xA2) return;
+  const belt = dv.getUint8(2), speed = dv.getUint8(3) / 10;
+  const t = (dv.getUint8(5)<<16)|(dv.getUint8(6)<<8)|dv.getUint8(7);
+  const d = ((dv.getUint8(8)<<16)|(dv.getUint8(9)<<8)|dv.getUint8(10)) / 100;
+  const st = (dv.getUint8(11)<<16)|(dv.getUint8(12)<<8)|dv.getUint8(13);
+  $('spd').textContent = speed.toFixed(1);
+  $('time').textContent = fmtTime(t);
+  $('dist').textContent = d.toFixed(2);
+  $('steps').textContent = st;
+  if (belt === 1 && !running) setRunning(true);
+  if (belt === 0 && running && speed === 0) setRunning(false);
+}
+
+// ---------- FTMS (standard, 0x1826) ----------
+function ftmsParse(dv) {
+  const flags = dv.getUint16(0, true); let o = 2;
+  if (!(flags & 1)) { $('spd').textContent = (dv.getUint16(o, true)/100).toFixed(1); o += 2; }
+  if (flags & 2) o += 2;
+  if (flags & 4 && dv.byteLength >= o+3) {
+    const m = dv.getUint8(o) | (dv.getUint8(o+1)<<8) | (dv.getUint8(o+2)<<16);
+    $('dist').textContent = (m/1000).toFixed(2);
+  }
+}
+async function ftmsCtrl(bytes) { await cp.writeValueWithResponse(new Uint8Array(bytes)); await new Promise(r => setTimeout(r, 150)); }
+function speedBytes(v) { const s = Math.round(v*100); return [0x02, s & 0xFF, s >> 8]; }
+
+// ---------- Anslutning ----------
+async function connect() {
+  if (!navigator.bluetooth) {
+    alert('Den här webbläsaren saknar Web Bluetooth.\n\nAndroid: öppna sidan i Chrome.\niPhone: använd appen "Bluefy" från App Store.\nDator: Chrome eller Edge.');
+    return;
+  }
+  try {
+    setStatus('Söker…');
+    dev = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: [0x1826, 0xFE00, 0x180A, 0xFFF0, 0xFFE0, 0xFFF5, 0xFEE7, 0x1814, 0x1816, 0x180D, 0xFD00, 0xFF00, 0xAE00,
+        '6e400001-b5a3-f393-e0a9-e50e24dcca9e', '49535343-fe7d-4ae5-8fa9-9fafd205e455']
+    });
+    dev.addEventListener('gattserverdisconnected', onDisconnect);
+    const gatt = await dev.gatt.connect();
+    setStatus('Ansluter…');
+    await diagnose(gatt);
+
+    try {                                       // KingSmith först
+      const s = await gatt.getPrimaryService(0xFE00);
+      writeChar = await s.getCharacteristic(0xFE02);
+      const n = await s.getCharacteristic(0xFE01);
+      await n.startNotifications();
+      n.addEventListener('characteristicvaluechanged', e => ksParse(e.target.value));
+      proto = 'ks';
+      pollId = setInterval(() => ksWrite(0, 0).catch(()=>{}), 1000);   // be om status varje sekund
+    } catch (e) {
+      const s = await gatt.getPrimaryService(0x1826);                  // annars FTMS
+      cp = await s.getCharacteristic(0x2AD9);
+      await cp.startNotifications();
+      cp.addEventListener('characteristicvaluechanged', e => log('CP: ' + [...new Uint8Array(e.target.value.buffer)].map(x=>x.toString(16)).join(' ')));
+      try {
+        const d = await s.getCharacteristic(0x2ACD);
+        await d.startNotifications();
+        d.addEventListener('characteristicvaluechanged', e => ftmsParse(e.target.value));
+      } catch(e) {}
+      await ftmsCtrl([0x00]);                   // request control
+      proto = 'ftms';
+    }
+    setStatus(`Ansluten: ${dev.name || 'gåmatta'} (${proto === 'ks' ? 'WalkingPad' : 'FTMS'})`, true);
+    $('connect').textContent = 'Koppla från';
+    $('main').disabled = false;
+    keepAwake();
+  } catch (e) {
+    setStatus('Kunde inte ansluta');
+    log(e.message);
+    if (/service/i.test(e.message)) alert('Mattan svarade men använder ett protokoll appen inte känner igen än. Skicka namnet på mattan till Claude.');
+  }
+}
+function onDisconnect() {
+  clearInterval(pollId); clearInterval(timerId);
+  proto = null; setRunning(false);
+  $('main').disabled = true; $('connect').textContent = 'Anslut';
+  setStatus('Frånkopplad');
+}
+
+// ---------- Diagnos ----------
+async function diagnose(gatt) {
+  const out = [`Namn: ${dev.name || '(inget)'}`];
+  try {
+    for (const s of await gatt.getPrimaryServices()) {
+      out.push('S ' + s.uuid.slice(0, 8));
+      try {
+        for (const c of await s.getCharacteristics()) {
+          const p = c.properties, f = [];
+          if (p.read) f.push('R'); if (p.write) f.push('W'); if (p.writeWithoutResponse) f.push('Wn');
+          if (p.notify) f.push('N'); if (p.indicate) f.push('I');
+          out.push('  C ' + c.uuid.slice(0, 8) + ' ' + f.join(','));
+        }
+      } catch (e) {}
+    }
+  } catch (e) { out.push('Inga kända tjänster hittades'); }
+  $('diag').textContent = out.join('\n');
+  $('diagbox').hidden = false;
+}
+
+// ---------- Kommandon ----------
+async function start() {
+  vibrate(); setRunning(true);
+  try {
+    if (proto === 'ks') {
+      await ksWrite(2, 1);                      // manuellt läge
+      await ksWrite(4, 1);                      // starta bandet
+      setTimeout(() => ksWrite(1, Math.round(target*10)).catch(()=>{}), 3500);
+    } else {
+      await ftmsCtrl([0x07]);
+      setTimeout(() => ftmsCtrl(speedBytes(target)).catch(()=>{}), 3500);
+      startTs = Date.now();
+      clearInterval(timerId);
+      timerId = setInterval(() => $('time').textContent = fmtTime((Date.now()-startTs)/1000), 500);
+    }
+  } catch (e) { log('start: ' + e.message); }
+}
+async function stop() {
+  vibrate(); setRunning(false);
+  for (let i = 0; i < 3; i++) {                 // skicka stopp flera gånger för säkerhets skull
+    try {
+      if (proto === 'ks') await ksWrite(1, 0);
+      else await ftmsCtrl([0x08, 0x01]);
+    } catch (e) { log('stopp: ' + e.message); }
+  }
+  clearInterval(timerId);
+}
+async function changeSpeed(d) {
+  target = Math.min(MAX, Math.max(MIN, Math.round((target + d)*10)/10));
+  showTarget(); vibrate();
+  if (!running || !proto) return;
+  try {
+    if (proto === 'ks') await ksWrite(1, Math.round(target*10));
+    else await ftmsCtrl(speedBytes(target));
+  } catch (e) { log('fart: ' + e.message); }
+}
+
+$('connect').onclick = () => dev?.gatt?.connected ? dev.gatt.disconnect() : connect();
+$('main').addEventListener('pointerdown', e => { e.preventDefault(); running ? stop() : start(); });
+$('plus').addEventListener('pointerdown', e => { e.preventDefault(); changeSpeed(+0.5); });
+$('minus').addEventListener('pointerdown', e => { e.preventDefault(); changeSpeed(-0.5); });
+document.addEventListener('keydown', e => {
+  if (!proto) return;
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); running ? stop() : start(); }
+  if (e.code === 'ArrowUp') changeSpeed(+0.5);
+  if (e.code === 'ArrowDown') changeSpeed(-0.5);
+});
+showTarget();
+</script>
+</body>
+</html>
